@@ -1,0 +1,38 @@
+# AI Operations Monitor - Dependencies
+
+# LangGraph & LangChain
+langgraph>=0.0.40
+langchain>=0.1.0
+langchain-openai>=0.0.5
+
+# OpenAI SDK (works with GPT-OSS-120B and any OpenAI-compatible endpoint)
+openai>=1.12.0
+
+# Async HTTP
+aiohttp>=3.9.0
+
+# MongoDB (async driver)
+motor>=3.3.0
+pymongo>=4.6.0
+
+# Scheduling (lightweight, no external services needed)
+apscheduler>=3.10.0
+
+# Configuration
+pydantic>=2.5.0
+pydantic-settings>=2.1.0
+pyyaml>=6.0.0
+python-dotenv>=1.0.0
+
+# HTTP client
+httpx>=0.26.0
+
+# Retry logic
+tenacity>=8.2.0
+
+# ============================================
+# Optional - Install only if you need them:
+# ============================================
+# pip install splunk-sdk    # For Splunk integration
+# pip install aiokafka      # For Kafka integration
+# pip install kubernetes    # For K8s integration

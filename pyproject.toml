@@ -1,0 +1,41 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ai-ops-monitor"
+version = "0.1.0"
+description = "Autonomous incident detection and remediation system"
+readme = "docs/EXECUTIVE_SUMMARY.md"
+requires-python = ">=3.10"
+dependencies = [
+    "langgraph>=0.0.40",
+    "langchain>=0.1.0",
+    "langchain-openai>=0.0.5",
+    "openai>=1.12.0",
+    "aiohttp>=3.9.0",
+    "motor>=3.3.0",
+    "pymongo>=4.6.0",
+    "apscheduler>=3.10.0",
+    "pydantic>=2.5.0",
+    "pydantic-settings>=2.1.0",
+    "pyyaml>=6.0.0",
+    "python-dotenv>=1.0.0",
+    "httpx>=0.26.0",
+    "tenacity>=8.2.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=7.0.0",
+    "pytest-asyncio>=0.21.0",
+]
+splunk = ["splunk-sdk"]
+kafka = ["aiokafka"]
+kubernetes = ["kubernetes"]
+
+[project.scripts]
+aios = "ai_ops.__main__:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]

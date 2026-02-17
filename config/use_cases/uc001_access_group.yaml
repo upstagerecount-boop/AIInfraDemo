@@ -1,0 +1,263 @@
+# =============================================================================
+# UC001: Access Group Creation Monitor
+# =============================================================================
+# Monitors orders to ensure access groups are created within SLA.
+# If access group is missing after threshold time, investigates and remediates.
+# =============================================================================
+
+id: UC001_ACCESS_GROUP
+name: "Access Group Creation Monitor"
+description: |
+  Ensures that access groups (userProductInfo.productGroupId) are created
+  for all orders within the expected SLA. Investigates failures by checking
+  service logs, Kafka status, and system health.
+
+# Schedule: How often to run detection
+schedule:
+  type: interval
+  every: 5m
+
+# =============================================================================
+# DETECTION: Find orders with missing access groups
+# =============================================================================
+detection:
+  collection: "entitlements"
+
+  # Query conditions (all must be true)
+  query:
+    - field: "metaData.createdDate"
+      operator: "older_than_minutes"
+      value: 30    # Created more than 30 minutes ago
+
+    - field: "userProductInfo.productGroupId"
+      operator: "is_empty"      # productGroupId is null, empty array, or missing
+
+  # SLA for this use case
+  sla_minutes: 30
+
+  # Fields to extract from matched documents (used in investigation & remediation)
+  extract:
+    order_id: "entitlementInfo.dlfEntitlementId"
+    email: "entitlementInfo.email"
+    customer_number: "customerInfo[0].customerNumber"
+    customer_type: "orderInfo.swrcDetails.custType"
+    product_sku: "productInfo.itemNumber"
+    service_tag: "deviceInfo.deviceAssetId"
+    created_date: "metaData.createdDate"
+    order_profile: "orderInfo.orderProfile"
+    fulfillment_id: "orderInfo.fulfillmentId"
+
+# =============================================================================
+# INVESTIGATION: Where to look for evidence
+# =============================================================================
+investigation:
+  # Run these checks in parallel
+  parallel: true
+
+  sources:
+    # Check service logs in Splunk
+    - name: "service_logs"
+      type: "splunk"
+      query: 'index=app_logs service="access-group-svc" order_id="{order_id}"'
+      time_range: "-2h"
+      look_for:
+        - pattern: "Exception"
+          indicates: "SERVICE_EXCEPTION"
+        - pattern: "timeout"
+          indicates: "TIMEOUT"
+        - pattern: "success"
+          indicates: "PROCESSED_OK"
+
+    # Check if message exists in Kafka
+    - name: "kafka_message"
+      type: "kafka"
+      action: "check_message_exists"
+      topic: "${KAFKA_ACCESS_GROUP_TOPIC}"
+      key_field: "{order_id}"
+
+    # Check Kafka consumer status
+    - name: "kafka_consumer"
+      type: "kafka"
+      action: "check_consumer_health"
+      consumer_group: "${KAFKA_ACCESS_GROUP_CONSUMER}"
+
+    # Check Kubernetes deployment health
+    - name: "service_health"
+      type: "kubernetes"
+      action: "check_deployment"
+      deployment: "${K8S_ACCESS_GROUP_DEPLOYMENT}"
+      namespace: "${K8S_NAMESPACE}"
+
+    # Check failure collection for recorded errors
+    - name: "failure_records"
+      type: "mongodb"
+      collection: "access_group_failures"
+      query:
+        - field: "order_id"
+          operator: "eq"
+          value: "{order_id}"
+
+# =============================================================================
+# DIAGNOSIS: Issue categories and their indicators
+# =============================================================================
+diagnosis:
+  # Context provided to LLM for understanding the system
+  context: |
+    This use case monitors Access Group creation for orders.
+
+    Normal flow:
+    1. Order is created in entitlements collection
+    2. Message is published to Kafka topic
+    3. Access Group consumer picks up the message
+    4. Access Group service creates the user group
+    5. Order is updated with productGroupId
+
+    Expected SLA: 30 minutes from order creation.
+
+    The field userProductInfo.productGroupId should be populated with the
+    created group ID once the access group is successfully created.
+
+  # Known issue categories
+  categories:
+    - id: "KAFKA_CONSUMER_DOWN"
+      description: "Kafka consumer is not running or crashed"
+      indicators:
+        - "kafka_consumer.active = false"
+        - "kafka_consumer.status = CrashLoopBackOff"
+        - "kafka_message.exists = true AND service_logs.found = false"
+      auto_remediable: true
+
+    - id: "MESSAGE_NOT_PRODUCED"
+      description: "Message was never published to Kafka"
+      indicators:
+        - "kafka_message.exists = false"
+        - "service_logs.found = false"
+      auto_remediable: true
+
+    - id: "SERVICE_DOWN"
+      description: "Access Group service is not running"
+      indicators:
+        - "service_health.status != Running"
+        - "service_health.available_replicas = 0"
+      auto_remediable: true
+
+    - id: "SERVICE_EXCEPTION"
+      description: "Service encountered an error while processing"
+      indicators:
+        - "service_logs contains 'Exception'"
+        - "failure_records.found = true"
+      auto_remediable: false
+
+    - id: "RESOURCE_EXHAUSTION"
+      description: "Service crashed due to memory or resource limits"
+      indicators:
+        - "service_health.restart_reason = OOMKilled"
+        - "service_health.restarts > 3"
+      auto_remediable: true
+
+    - id: "DATA_VALIDATION_ERROR"
+      description: "Order data failed validation"
+      indicators:
+        - "service_logs contains 'validation'"
+        - "failure_records.error_type = validation"
+      auto_remediable: false
+
+    - id: "EXTERNAL_DEPENDENCY_FAILURE"
+      description: "External service or API is unavailable"
+      indicators:
+        - "service_logs contains 'connection refused'"
+        - "service_logs contains 'external API'"
+      auto_remediable: false
+
+    - id: "UNKNOWN"
+      description: "Unable to determine root cause"
+      indicators: []
+      auto_remediable: false
+
+# =============================================================================
+# REMEDIATION: Actions for each issue category
+# =============================================================================
+remediation:
+  KAFKA_CONSUMER_DOWN:
+    action: "restart_pod"
+    params:
+      deployment: "${K8S_ACCESS_GROUP_CONSUMER}"
+      namespace: "${K8S_NAMESPACE}"
+    verify_after: 120  # seconds
+
+  MESSAGE_NOT_PRODUCED:
+    action: "call_api"
+    params:
+      method: "POST"
+      url: "${ACCESS_GROUP_API_URL}/api/v1/process"
+      body:
+        order_id: "{order_id}"
+        customer_number: "{customer_number}"
+        email: "{email}"
+    verify_after: 180
+
+  SERVICE_DOWN:
+    action: "restart_deployment"
+    params:
+      deployment: "${K8S_ACCESS_GROUP_DEPLOYMENT}"
+      namespace: "${K8S_NAMESPACE}"
+    verify_after: 120
+
+  RESOURCE_EXHAUSTION:
+    action: "scale_and_restart"
+    params:
+      deployment: "${K8S_ACCESS_GROUP_CONSUMER}"
+      namespace: "${K8S_NAMESPACE}"
+      increase_memory: true
+      memory_increment: "512Mi"
+    verify_after: 180
+
+  SERVICE_EXCEPTION:
+    action: "escalate"
+    params:
+      team: "dev"
+      channel: "${SLACK_DEV_CHANNEL}"
+      priority: "high"
+      create_ticket: true
+
+  DATA_VALIDATION_ERROR:
+    action: "escalate"
+    params:
+      team: "data"
+      channel: "${SLACK_DATA_CHANNEL}"
+      priority: "medium"
+
+  EXTERNAL_DEPENDENCY_FAILURE:
+    action: "escalate"
+    params:
+      team: "sre"
+      channel: "${SLACK_SRE_CHANNEL}"
+      priority: "high"
+
+  UNKNOWN:
+    action: "escalate"
+    params:
+      team: "sre"
+      channel: "${SLACK_SRE_CHANNEL}"
+      priority: "high"
+      include_full_evidence: true
+
+# =============================================================================
+# VERIFICATION: How to confirm the fix worked
+# =============================================================================
+verification:
+  collection: "entitlements"
+
+  # Find the same order
+  find_by:
+    field: "entitlementInfo.dlfEntitlementId"
+    value: "{order_id}"
+
+  # Success condition
+  success_condition:
+    - field: "userProductInfo.productGroupId"
+      operator: "is_not_empty"
+
+  # Timing
+  timeout: 300        # Max time to wait (seconds)
+  retry_interval: 30  # Check every N seconds

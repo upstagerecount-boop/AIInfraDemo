@@ -1,0 +1,123 @@
+# =============================================================================
+# AI Operations Monitor - Global Settings
+# =============================================================================
+# This file contains global configuration. Environment-specific values
+# should be set via environment variables (see .env.example)
+
+app:
+  name: "AI Operations Monitor"
+  version: "0.1.0"
+  environment: ${ENV:development}
+  log_level: ${LOG_LEVEL:INFO}
+
+# =============================================================================
+# LLM Configuration
+# =============================================================================
+# Supports any OpenAI-compatible endpoint (GPT-OSS, OpenAI, Azure, etc.)
+llm:
+  provider: "openai_compatible"
+  base_url: ${LLM_BASE_URL}
+  api_key: ${LLM_API_KEY}
+  model: ${LLM_MODEL:gpt-4}
+  temperature: 0.1
+  max_tokens: 4096
+  timeout: 120
+
+# =============================================================================
+# Embedding Configuration (for pattern similarity matching)
+# =============================================================================
+embedding:
+  provider: "openai_compatible"
+  base_url: ${EMBEDDING_BASE_URL:${LLM_BASE_URL}}
+  api_key: ${EMBEDDING_API_KEY:${LLM_API_KEY}}
+  model: ${EMBEDDING_MODEL:text-embedding-3-small}
+  dimensions: 1536
+
+# =============================================================================
+# Source Database (Your application data)
+# =============================================================================
+source_db:
+  uri: ${MONGODB_URI}
+  database: ${MONGODB_DATABASE}
+  # Connection pool settings
+  max_pool_size: 10
+  min_pool_size: 1
+
+# =============================================================================
+# AIOS Internal Database (incidents, patterns, learning)
+# =============================================================================
+aios_db:
+  uri: ${AIOS_MONGODB_URI}
+  database: ${AIOS_MONGODB_DATABASE:aios}
+  collections:
+    incidents: "incidents"
+    patterns: "patterns"
+    outcomes: "outcomes"
+    embeddings: "incident_embeddings"
+    feedback: "feedback"
+
+# =============================================================================
+# Confidence Thresholds
+# =============================================================================
+confidence:
+  # Auto-remediate if confidence >= this value
+  auto_remediate_threshold: 0.85
+  # Suggest action if confidence between suggest and auto thresholds
+  suggest_threshold: 0.60
+  # Escalate immediately if confidence < suggest threshold
+  # Minimum historical samples needed before trusting pattern
+  min_historical_samples: 5
+  # Weights for confidence calculation
+  weights:
+    llm_confidence: 0.30
+    historical_success: 0.40
+    evidence_strength: 0.20
+    pattern_frequency: 0.10
+
+# =============================================================================
+# Investigation Settings
+# =============================================================================
+investigation:
+  # Run investigation sources in parallel
+  parallel: true
+  # Default timeout for each investigation source (seconds)
+  default_timeout: 30
+  # Maximum retries for failed investigations
+  max_retries: 2
+
+# =============================================================================
+# Verification Settings
+# =============================================================================
+verification:
+  # Default timeout waiting for fix to take effect (seconds)
+  default_timeout: 300
+  # How often to check if fix worked (seconds)
+  default_retry_interval: 30
+
+# =============================================================================
+# Learning Settings
+# =============================================================================
+learning:
+  # Enable/disable learning from outcomes
+  enabled: true
+  # Number of similar incidents to retrieve for diagnosis
+  similar_incidents_count: 5
+  # Minimum similarity score (0-1) to consider an incident as "similar"
+  similarity_threshold: 0.75
+
+# =============================================================================
+# Celery / Scheduler Settings
+# =============================================================================
+celery:
+  broker_url: ${REDIS_URL:redis://localhost:6379/0}
+  result_backend: ${REDIS_URL:redis://localhost:6379/0}
+
+# =============================================================================
+# Notification Settings (Optional)
+# =============================================================================
+notifications:
+  enabled: true
+  default_channel: "slack"
+  slack:
+    webhook_url: ${SLACK_WEBHOOK_URL:}
+    default_channel: ${SLACK_DEFAULT_CHANNEL:#ops-alerts}

@@ -1,0 +1,506 @@
+# =============================================================================
+# UC001: User Group Creation Monitor
+# =============================================================================
+# Monitors entitlements to ensure user groups are created within SLA.
+# Flow: EntitlementBusinessService → Kafka (dlf_ent_created) → UserGroupManagement
+#       → Updates entitlement.userProductInfo.productGroupId
+#       → Creates entry in userProduct collection
+# =============================================================================
+
+id: UC001_USERGROUP
+name: "User Group Creation Monitor"
+description: |
+  Ensures that user groups (userProductInfo.productGroupId) are created
+  for all entitlements within the expected SLA (10 minutes).
+  Investigates failures by checking Kafka consumer status, service logs,
+  MongoDB connectivity, Oracle connectivity, and data validation.
+
+# Schedule: How often to run detection
+schedule:
+  type: interval
+  every: 5m
+
+# =============================================================================
+# DETECTION: Find entitlements with missing user groups
+# =============================================================================
+detection:
+  collection: "entitlement"
+
+  # Query conditions (all must be true)
+  query:
+    - field: "metaData.createdDate"
+      operator: "older_than_minutes"
+      value: 10    # Created more than 10 minutes ago
+
+    - field: "userProductInfo.productGroupId"
+      operator: "is_empty"      # productGroupId is null, empty array, or missing
+
+    - field: "downloadInfo.statusCode"
+      operator: "eq"
+      value: "0"    # Only check active entitlements
+
+  # SLA for this use case
+  sla_minutes: 10
+
+  # Fields to extract from matched documents (used in investigation & remediation)
+  extract:
+    entitlement_id: "entitlementInfo.dlfEntitlementId"
+    cirrus_entitlement_id: "entitlementInfo.cirrusEntitlementId"
+    email: "entitlementInfo.email"
+    ent_type: "entitlementInfo.entType"
+    is_newco: "entitlementInfo.isNewCo"
+    fulfillment_id: "orderInfo.fulfillmentId"
+    dp_id: "orderInfo.dpID"
+    order_bu_id: "orderInfo.orderBuId"
+    order_profile: "orderInfo.orderProfile"
+    item_number: "productInfo.itemNumber"
+    product_name: "productInfo.productName"
+    key_fulfillment_type: "productInfo.keyFulfillmentType"
+    party_id: "customerInfo[?type=='soldTo'].partyId | [0]"
+    party_site_id: "customerInfo[?type=='soldTo'].partySiteId | [0]"
+    customer_number: "customerInfo[?type=='soldTo'].customerNumber | [0]"
+    device_asset_id: "deviceInfo.deviceAssetId"
+    created_date: "metaData.createdDate"
+    last_updated_date: "metaData.lastUpdatedDate"
+
+# =============================================================================
+# INVESTIGATION: Where to look for evidence
+# =============================================================================
+investigation:
+  # Run these checks in parallel
+  parallel: true
+
+  sources:
+    # Check Kafka consumer status
+    - name: "kafka_consumer"
+      type: "kafka"
+      action: "check_consumer_health"
+      topic: "dlf_ent_created"
+      consumer_group: "usergroup-management-consumer"
+      look_for:
+        - status: "disconnected"
+          indicates: "KAFKA_CONSUMER_DOWN"
+        - lag: "> 1000"
+          indicates: "KAFKA_CONSUMER_LAG"
+
+    # Check if message exists in Kafka topic
+    - name: "kafka_message"
+      type: "kafka"
+      action: "check_message_exists"
+      topic: "dlf_ent_created"
+      key_field: "{entitlement_id}"
+      time_range: "-1h"
+
+    # Check UserGroupManagement service logs
+    - name: "service_logs"
+      type: "splunk"
+      query: 'index=app_logs service="UserGroupManagement" entitlementId="{entitlement_id}"'
+      time_range: "-2h"
+      look_for:
+        - pattern: "NullPointerException"
+          indicates: "SERVICE_EXCEPTION"
+        - pattern: "MongoTimeoutException"
+          indicates: "MONGODB_CONNECTION_ERROR"
+        - pattern: "ORA-12541"
+          indicates: "ORACLE_LISTENER_DOWN"
+        - pattern: "ORA-03114"
+          indicates: "ORACLE_CONNECTION_LOST"
+        - pattern: "ORA-06550"
+          indicates: "ORACLE_PROC_ERROR"
+        - pattern: "ORA-"
+          indicates: "ORACLE_ERROR"
+        - pattern: "validation failed"
+          indicates: "DATA_VALIDATION_ERROR"
+        - pattern: "moved to DLQ"
+          indicates: "DATA_ERROR_DLQ"
+        - pattern: "success"
+          indicates: "PROCESSED_OK"
+
+    # Check MongoDB connectivity
+    - name: "mongodb_health"
+      type: "mongodb"
+      action: "check_connection"
+      cluster: "${MONGODB_URI}"
+
+    # Check Oracle connectivity
+    - name: "oracle_health"
+      type: "oracle"
+      action: "check_connection"
+      connection_string: "${ORACLE_CONNECTION_STRING}"
+
+    # Check userProduct collection for entry
+    - name: "userproduct_entry"
+      type: "mongodb"
+      collection: "userProduct"
+      query:
+        - field: "emailAddress"
+          operator: "eq"
+          value: "{email}"
+        - field: "isDeleted"
+          operator: "eq"
+          value: "N"
+
+    # Check Kubernetes deployment health
+    - name: "service_health"
+      type: "kubernetes"
+      action: "check_deployment"
+      deployment: "usergroup-management"
+      namespace: "${K8S_NAMESPACE}"
+
+    # Check for failed records
+    - name: "failure_records"
+      type: "mongodb"
+      collection: "failed_orders"
+      query:
+        - field: "entitlementId"
+          operator: "eq"
+          value: "{entitlement_id}"
+
+# =============================================================================
+# DIAGNOSIS: Issue categories and their indicators
+# =============================================================================
+diagnosis:
+  # Context provided to LLM for understanding the system
+  context: |
+    This use case monitors User Group creation for entitlements.
+
+    Normal flow:
+    1. Entitlement is created in entitlement collection by EntitlementBusinessService
+    2. Kafka message is published to topic 'dlf_ent_created'
+    3. UserGroupManagement service consumes the message
+    4. Service creates user group in Oracle database
+    5. Service updates entitlement.userProductInfo.productGroupId in MongoDB
+    6. Service creates entry in userProduct collection
+
+    Expected SLA: 10 minutes from entitlement creation.
+
+    Key fields:
+    - entitlement.userProductInfo.productGroupId: Should be populated with group ID
+    - userProduct collection: Should have entry with matching email and productGroupId
+
+    Common error patterns:
+    - No error logs = Kafka consumer issue (message not consumed)
+    - ORA-* errors = Oracle database issues
+    - MongoTimeoutException = MongoDB connectivity issues
+    - NullPointerException = Data/code issue
+    - validation failed = Missing required data fields
+
+  # Known issue categories
+  categories:
+    - id: "KAFKA_CONSUMER_DOWN"
+      description: "Kafka consumer for dlf_ent_created is not running or disconnected"
+      indicators:
+        - "kafka_consumer.status = disconnected"
+        - "kafka_consumer.active = false"
+        - "service_logs.found = false AND kafka_message.exists = true"
+      auto_remediable: true
+      severity: critical
+
+    - id: "KAFKA_CONSUMER_LAG"
+      description: "Kafka consumer has high lag, processing is delayed"
+      indicators:
+        - "kafka_consumer.lag > 1000"
+        - "kafka_message.exists = true AND service_logs.found = false"
+      auto_remediable: true
+      severity: high
+
+    - id: "MONGODB_CONNECTION_ERROR"
+      description: "Cannot connect to MongoDB to update entitlement"
+      indicators:
+        - "service_logs contains 'MongoTimeoutException'"
+        - "service_logs contains 'Failed to connect to MongoDB'"
+        - "mongodb_health.status = unhealthy"
+      auto_remediable: false
+      severity: critical
+
+    - id: "ORACLE_LISTENER_DOWN"
+      description: "Oracle TNS listener is not running (ORA-12541)"
+      indicators:
+        - "service_logs contains 'ORA-12541'"
+        - "oracle_health.status = unhealthy"
+      auto_remediable: false
+      severity: critical
+
+    - id: "ORACLE_CONNECTION_LOST"
+      description: "Lost connection to Oracle database (ORA-03114)"
+      indicators:
+        - "service_logs contains 'ORA-03114'"
+        - "service_logs contains 'not connected to ORACLE'"
+      auto_remediable: false
+      severity: critical
+
+    - id: "ORACLE_PROC_ERROR"
+      description: "Oracle stored procedure error (ORA-06550)"
+      indicators:
+        - "service_logs contains 'ORA-06550'"
+        - "service_logs contains 'PLS-00201'"
+        - "service_logs contains 'Stored procedure execution failed'"
+      auto_remediable: false
+      severity: high
+
+    - id: "ORACLE_ERROR"
+      description: "Generic Oracle database error"
+      indicators:
+        - "service_logs contains 'ORA-'"
+      auto_remediable: false
+      severity: high
+
+    - id: "SERVICE_EXCEPTION"
+      description: "UserGroupManagement service encountered a code exception"
+      indicators:
+        - "service_logs contains 'NullPointerException'"
+        - "service_logs contains 'Exception'"
+        - "failure_records.found = true"
+      auto_remediable: false
+      severity: high
+
+    - id: "DATA_VALIDATION_ERROR"
+      description: "Entitlement data failed validation (missing partyId, partySiteId, etc.)"
+      indicators:
+        - "service_logs contains 'validation failed'"
+        - "service_logs contains 'moved to DLQ'"
+        - "service_logs contains 'required field'"
+      auto_remediable: false
+      severity: medium
+
+    - id: "SERVICE_DOWN"
+      description: "UserGroupManagement service is not running"
+      indicators:
+        - "service_health.status != Running"
+        - "service_health.available_replicas = 0"
+      auto_remediable: true
+      severity: critical
+
+    - id: "RESOURCE_EXHAUSTION"
+      description: "Service crashed due to memory or resource limits"
+      indicators:
+        - "service_health.restart_reason = OOMKilled"
+        - "service_health.restarts > 3"
+      auto_remediable: true
+      severity: high
+
+    - id: "UNKNOWN"
+      description: "Unable to determine root cause from available evidence"
+      indicators: []
+      auto_remediable: false
+      severity: high
+
+# =============================================================================
+# REMEDIATION: Actions for each issue category
+# =============================================================================
+remediation:
+  KAFKA_CONSUMER_DOWN:
+    action: "restart_pod"
+    description: "Restart the Kafka consumer pod to restore message consumption"
+    params:
+      deployment: "usergroup-management-consumer"
+      namespace: "${K8S_NAMESPACE}"
+    verify_after: 120  # seconds
+    post_action: "reprocess_pending"
+
+  KAFKA_CONSUMER_LAG:
+    action: "scale_deployment"
+    description: "Scale up consumer pods to handle backlog"
+    params:
+      deployment: "usergroup-management-consumer"
+      namespace: "${K8S_NAMESPACE}"
+      replicas: 3
+    verify_after: 300
+
+  MONGODB_CONNECTION_ERROR:
+    action: "escalate"
+    description: "MongoDB connection issue requires DBA attention"
+    params:
+      team: "dba"
+      channel: "${SLACK_DBA_CHANNEL}"
+      priority: "critical"
+      create_ticket: true
+      ticket_queue: "DBA-MONGODB"
+
+  ORACLE_LISTENER_DOWN:
+    action: "escalate"
+    description: "Oracle TNS listener down - requires DBA immediate attention"
+    params:
+      team: "dba"
+      channel: "${SLACK_DBA_CHANNEL}"
+      priority: "critical"
+      create_ticket: true
+      ticket_queue: "DBA-ORACLE"
+      runbook_link: "https://wiki.kk.com/runbooks/oracle-listener-recovery"
+
+  ORACLE_CONNECTION_LOST:
+    action: "escalate"
+    description: "Oracle connection lost - check database health"
+    params:
+      team: "dba"
+      channel: "${SLACK_DBA_CHANNEL}"
+      priority: "critical"
+      create_ticket: true
+
+  ORACLE_PROC_ERROR:
+    action: "escalate"
+    description: "Oracle stored procedure error - requires dev investigation"
+    params:
+      team: "dev"
+      channel: "${SLACK_DEV_CHANNEL}"
+      priority: "high"
+      create_ticket: true
+      ticket_queue: "DEV-USERGROUP"
+
+  ORACLE_ERROR:
+    action: "escalate"
+    description: "Oracle database error - requires DBA attention"
+    params:
+      team: "dba"
+      channel: "${SLACK_DBA_CHANNEL}"
+      priority: "high"
+      create_ticket: true
+
+  SERVICE_EXCEPTION:
+    action: "escalate"
+    description: "Code exception in UserGroupManagement service"
+    params:
+      team: "dev"
+      channel: "${SLACK_DEV_CHANNEL}"
+      priority: "high"
+      create_ticket: true
+      include_stack_trace: true
+
+  DATA_VALIDATION_ERROR:
+    action: "escalate"
+    description: "Data validation failed - check source system data quality"
+    params:
+      team: "data"
+      channel: "${SLACK_DATA_CHANNEL}"
+      priority: "medium"
+      create_ticket: true
+      include_payload: true
+
+  SERVICE_DOWN:
+    action: "restart_deployment"
+    description: "Restart the UserGroupManagement service deployment"
+    params:
+      deployment: "usergroup-management"
+      namespace: "${K8S_NAMESPACE}"
+    verify_after: 120
+
+  RESOURCE_EXHAUSTION:
+    action: "scale_and_restart"
+    description: "Increase resources and restart service"
+    params:
+      deployment: "usergroup-management"
+      namespace: "${K8S_NAMESPACE}"
+      increase_memory: true
+      memory_increment: "512Mi"
+    verify_after: 180
+
+  UNKNOWN:
+    action: "escalate"
+    description: "Unable to determine root cause - requires manual investigation"
+    params:
+      team: "sre"
+      channel: "${SLACK_SRE_CHANNEL}"
+      priority: "high"
+      include_full_evidence: true
+      create_ticket: true
+
+# =============================================================================
+# VERIFICATION: How to confirm the fix worked
+# =============================================================================
+verification:
+  collection: "entitlement"
+  find_by:
+    entitlementInfo.dlfEntitlementId: "entitlement_id"
+  success_condition:
+    - field: "userProductInfo.productGroupId"
+      operator: "ne"
+      value: null
+  timeout: 300        # Max time to wait (seconds)
+  retry_interval: 30  # Check every N seconds
+
+# =============================================================================
+# CHAIN OF THOUGHT: Evidence analysis prompts for LLM
+# =============================================================================
+chain_of_thought:
+  system_prompt: |
+    You are an SRE expert analyzing User Group creation failures in kk's entitlement system.
+
+    Your task is to analyze evidence and determine:
+    1. What is the root cause?
+    2. What is the severity?
+    3. What remediation steps are needed?
+
+    Always use chain-of-thought reasoning to explain your analysis.
+
+  evidence_analysis_prompt: |
+    ## System Flow
+    EntitlementBusinessService → Kafka (dlf_ent_created) → UserGroupManagement Service
+    → Creates User Group in Oracle → Updates MongoDB (entitlement.userProductInfo.productGroupId)
+    → Creates entry in userProduct collection
+
+    ## Evidence
+    {evidence}
+
+    ## Analysis Required
+    1. Timeline: When was the entitlement created? How long has it been waiting?
+    2. Kafka: Was the message produced? Is the consumer healthy?
+    3. Logs: Are there any errors? What type (ORA-*, Mongo*, Exception)?
+    4. Databases: Are MongoDB and Oracle connections healthy?
+    5. Data: Is there any indication of data validation issues?
+
+    Based on this evidence, determine:
+    - root_cause: The primary issue category
+    - severity: critical/high/medium/low
+    - chain_of_thought: Your reasoning steps
+    - resolution_steps: Specific actions to fix
+    - prevention: How to prevent recurrence
+
+# =============================================================================
+# NOTIFICATIONS: Alert configuration
+# =============================================================================
+notifications:
+  on_detection:
+    enabled: true
+    channels:
+      - type: "slack"
+        channel: "${SLACK_ALERTS_CHANNEL}"
+        template: |
+          :warning: *User Group Creation Delayed*
+          Entitlement: `{entitlement_id}`
+          Email: {email}
+          Created: {created_date}
+          Age: {age_minutes} minutes (SLA: 10 min)
+
+  on_diagnosis:
+    enabled: true
+    channels:
+      - type: "slack"
+        channel: "${SLACK_ALERTS_CHANNEL}"
+        template: |
+          :mag: *Root Cause Identified*
+          Entitlement: `{entitlement_id}`
+          Issue: {diagnosis_category}
+          Severity: {severity}
+          Auto-remediable: {auto_remediable}
+
+  on_remediation:
+    enabled: true
+    channels:
+      - type: "slack"
+        channel: "${SLACK_ALERTS_CHANNEL}"
+        template: |
+          :hammer_and_wrench: *Remediation {status}*
+          Entitlement: `{entitlement_id}`
+          Action: {remediation_action}
+          Result: {result}
+
+  on_resolution:
+    enabled: true
+    channels:
+      - type: "slack"
+        channel: "${SLACK_ALERTS_CHANNEL}"
+        template: |
+          :white_check_mark: *Issue Resolved*
+          Entitlement: `{entitlement_id}`
+          productGroupId: {product_group_id}
+          Resolution time: {resolution_time_minutes} minutes

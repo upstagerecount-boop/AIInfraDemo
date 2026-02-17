@@ -1,0 +1,404 @@
+# =============================================================================
+# UC002: CFO Notification (Email Communication) Monitor
+# =============================================================================
+# Monitors that CFO email notifications are sent within SLA.
+# Flow: ordernotification → RabbitMQ (cfo-notification-queue) → CFOAdapter
+#       → cforequest (success) or cfofailed (failure)
+# =============================================================================
+
+id: UC002_CFO_NOTIFICATION
+name: "CFO Notification Monitor"
+description: |
+  Ensures CFO email notifications are sent for all orders within the expected
+  SLA (5 minutes). Investigates failures by checking cfofailed collection,
+  RabbitMQ queue status, service logs, and Kubernetes deployment health.
+
+# Schedule: How often to run detection
+schedule:
+  type: interval
+  every: 5m
+
+# =============================================================================
+# DETECTION: Find orders missing CFO notification
+# =============================================================================
+# NOTE: Detection checks ordernotification for orders older than SLA.
+# Investigation then checks if record exists in cforequest (success) or cfofailed (error).
+detection:
+  collection: "ordernotification"
+
+  # Query conditions (all must be true)
+  query:
+    - field: "metaData.createdDate"
+      operator: "older_than_minutes"
+      value: 5    # Created more than 5 minutes ago (SLA)
+
+    - field: "cfoProcessed"
+      operator: "ne"
+      value: true    # Not yet processed (optional flag if you have one)
+
+  # SLA for this use case
+  sla_minutes: 5
+
+  # Fields to extract from matched documents
+  extract:
+    order_id: "orderInfo.orderId"
+    notification_id: "notificationId"
+    email: "customerInfo.email"
+    contract_id: "contractInfo.contractId"
+    transaction_contract: "transactionContract"
+    order_type: "orderInfo.orderType"
+    created_date: "metaData.createdDate"
+    last_updated_date: "metaData.lastUpdatedDate"
+
+# =============================================================================
+# INVESTIGATION: Where to look for evidence
+# =============================================================================
+investigation:
+  parallel: true
+
+  sources:
+    # Check if record exists in cforequest (success collection)
+    - name: "cforequest_check"
+      type: "mongodb"
+      collection: "cforequest"
+      query:
+        - field: "orderId"
+          operator: "eq"
+          value: "{order_id}"
+
+    # Check cfofailed collection for error details
+    - name: "cfofailed_check"
+      type: "mongodb"
+      collection: "cfofailed"
+      query:
+        - field: "orderId"
+          operator: "eq"
+          value: "{order_id}"
+
+    # Check RabbitMQ queue status
+    - name: "rmq_queue"
+      type: "rabbitmq"
+      action: "check_queue_health"
+      queue: "cfo-notification-queue"
+      look_for:
+        - status: "blocked"
+          indicates: "RMQ_QUEUE_BLOCKED"
+        - messages_ready: "> 1000"
+          indicates: "RMQ_QUEUE_BACKLOG"
+        - consumers: "0"
+          indicates: "RMQ_NO_CONSUMERS"
+
+    # Check CFOAdapter service logs in Splunk
+    - name: "service_logs"
+      type: "splunk"
+      query: 'index=app_logs service="CFOAdapter" orderId="{order_id}"'
+      time_range: "-1h"
+      look_for:
+        - pattern: "NullPointerException"
+          indicates: "SERVICE_EXCEPTION"
+        - pattern: "ConnectionRefused"
+          indicates: "NETWORK_ERROR"
+        - pattern: "SocketTimeoutException"
+          indicates: "NETWORK_TIMEOUT"
+        - pattern: "UnknownHostException"
+          indicates: "DNS_ERROR"
+        - pattern: "validation failed"
+          indicates: "DATA_VALIDATION_ERROR"
+        - pattern: "Invalid email"
+          indicates: "DATA_VALIDATION_ERROR"
+        - pattern: "missing required field"
+          indicates: "DATA_VALIDATION_ERROR"
+        - pattern: "SMTP error"
+          indicates: "EMAIL_SERVER_ERROR"
+        - pattern: "success"
+          indicates: "PROCESSED_OK"
+
+    # Check Kubernetes deployment health
+    - name: "service_health"
+      type: "kubernetes"
+      action: "check_deployment"
+      deployment: "cfoadapter"
+      namespace: "${K8S_NAMESPACE}"
+
+    # Check for pod restarts/crashes
+    - name: "pod_status"
+      type: "kubernetes"
+      action: "check_pods"
+      label_selector: "app=cfoadapter"
+      namespace: "${K8S_NAMESPACE}"
+
+# =============================================================================
+# DIAGNOSIS: Issue categories and their indicators
+# =============================================================================
+diagnosis:
+  context: |
+    This use case monitors CFO email notification delivery for orders.
+
+    Normal flow:
+    1. Order is created in ordernotification collection
+    2. Message is published to RabbitMQ queue 'cfo-notification-queue'
+    3. CFOAdapter service consumes the message
+    4. CFOAdapter sends email notification to customer
+    5. On success: record created in cforequest collection
+    6. On failure: record created in cfofailed collection with error reason
+
+    Expected SLA: 5 minutes from order creation.
+
+    Key indicators:
+    - Record in cforequest = success (should not be detected)
+    - Record in cfofailed = check error reason
+    - No record in either = message stuck or service issue
+
+  categories:
+    - id: "DATA_VALIDATION_ERROR"
+      description: "Order data failed validation (invalid email, missing fields)"
+      indicators:
+        - "cfofailed_check.found = true AND error array contains 'validation'"
+        - "cfofailed_check.found = true AND error array contains 'invalid'"
+        - "cfofailed_check.found = true AND error array contains 'missing'"
+        - "service_logs contains 'validation failed'"
+        - "service_logs contains 'Invalid email'"
+      auto_remediable: false
+      severity: medium
+
+    - id: "RMQ_QUEUE_BLOCKED"
+      description: "RabbitMQ queue is blocked or has no consumers"
+      indicators:
+        - "rmq_queue.status = blocked"
+        - "rmq_queue.consumers = 0"
+        - "cforequest_check.found = false AND cfofailed_check.found = false"
+      auto_remediable: true
+      severity: critical
+
+    - id: "RMQ_QUEUE_BACKLOG"
+      description: "RabbitMQ queue has large message backlog, messages stuck"
+      indicators:
+        - "rmq_queue.messages_ready > 1000"
+        - "cforequest_check.found = false AND cfofailed_check.found = false"
+      auto_remediable: true
+      severity: high
+
+    - id: "NETWORK_ERROR"
+      description: "Network connectivity issue (connection refused, timeout, DNS)"
+      indicators:
+        - "cfofailed_check.found = true AND error array contains 'network'"
+        - "cfofailed_check.found = true AND error array contains 'timeout'"
+        - "cfofailed_check.found = true AND error array contains 'connection'"
+        - "service_logs contains 'ConnectionRefused'"
+        - "service_logs contains 'SocketTimeoutException'"
+        - "service_logs contains 'UnknownHostException'"
+      auto_remediable: true
+      severity: high
+
+    - id: "EMAIL_SERVER_ERROR"
+      description: "SMTP/Email server error"
+      indicators:
+        - "cfofailed_check.found = true AND error array contains 'SMTP'"
+        - "cfofailed_check.found = true AND error array contains 'mail'"
+        - "service_logs contains 'SMTP error'"
+      auto_remediable: false
+      severity: high
+
+    - id: "SERVICE_EXCEPTION"
+      description: "CFOAdapter service encountered a code exception"
+      indicators:
+        - "cfofailed_check.found = true AND error array contains 'exception'"
+        - "cfofailed_check.found = true AND error array contains 'NullPointer'"
+        - "service_logs contains 'NullPointerException'"
+        - "service_logs contains 'Exception'"
+      auto_remediable: false
+      severity: high
+
+    - id: "SERVICE_DOWN"
+      description: "CFOAdapter service is not running"
+      indicators:
+        - "service_health.status != Running"
+        - "service_health.available_replicas = 0"
+        - "pod_status.all_healthy = false"
+      auto_remediable: true
+      severity: critical
+
+    - id: "MESSAGE_STUCK_IN_QUEUE"
+      description: "Message published but stuck in RabbitMQ queue, not consumed"
+      indicators:
+        - "cforequest_check.found = false"
+        - "cfofailed_check.found = false"
+        - "rmq_queue.messages_ready > 0"
+        - "service_health.status = Running"
+      auto_remediable: true
+      severity: high
+
+    - id: "MESSAGE_NOT_PUBLISHED"
+      description: "Message was never published to RabbitMQ - push via swagger"
+      indicators:
+        - "cforequest_check.found = false"
+        - "cfofailed_check.found = false"
+        - "rmq_queue.messages_ready = 0"
+        - "service_health.status = Running"
+      auto_remediable: true
+      severity: high
+
+    - id: "UNKNOWN"
+      description: "Unable to determine root cause"
+      indicators: []
+      auto_remediable: false
+      severity: high
+
+# =============================================================================
+# REMEDIATION: Actions for each issue category
+# =============================================================================
+remediation:
+  DATA_VALIDATION_ERROR:
+    action: "escalate"
+    description: "Data validation failed - requires manual data fix"
+    params:
+      team: "data"
+      channel: "${SLACK_DATA_CHANNEL}"
+      priority: "medium"
+      create_ticket: true
+      include_payload: true
+
+  RMQ_QUEUE_BLOCKED:
+    action: "restart_pod"
+    description: "Restart CFOAdapter to reconnect to RabbitMQ"
+    params:
+      deployment: "cfoadapter"
+      namespace: "${K8S_NAMESPACE}"
+    verify_after: 120
+
+  RMQ_QUEUE_BACKLOG:
+    action: "restart_pod"
+    description: "Restart CFOAdapter to reconnect and process backlog"
+    params:
+      deployment: "cfoadapter"
+      namespace: "${K8S_NAMESPACE}"
+    verify_after: 300
+
+  MESSAGE_STUCK_IN_QUEUE:
+    action: "restart_pod"
+    description: "Restart CFOAdapter service to consume stuck messages"
+    params:
+      deployment: "cfoadapter"
+      namespace: "${K8S_NAMESPACE}"
+    verify_after: 120
+
+  NETWORK_ERROR:
+    action: "restart_and_retry"
+    description: "Restart service, wait 5 min, then push via swagger if still not processed"
+    params:
+      deployment: "cfoadapter"
+      namespace: "${K8S_NAMESPACE}"
+      wait_seconds: 300
+      fallback_action: "reprocess_via_swagger"
+    verify_after: 300
+
+  EMAIL_SERVER_ERROR:
+    action: "escalate"
+    description: "Email server issue - requires infra team"
+    params:
+      team: "infra"
+      channel: "${SLACK_INFRA_CHANNEL}"
+      priority: "high"
+      create_ticket: true
+
+  SERVICE_EXCEPTION:
+    action: "escalate"
+    description: "Code exception in CFOAdapter - requires dev investigation"
+    params:
+      team: "dev"
+      channel: "${SLACK_DEV_CHANNEL}"
+      priority: "high"
+      create_ticket: true
+      include_stack_trace: true
+
+  SERVICE_DOWN:
+    action: "restart_deployment"
+    description: "Restart CFOAdapter service"
+    params:
+      deployment: "cfoadapter"
+      namespace: "${K8S_NAMESPACE}"
+    verify_after: 120
+
+  MESSAGE_NOT_PUBLISHED:
+    action: "reprocess_via_swagger"
+    description: "Push transaction contract directly to CFOAdapter swagger"
+    params:
+      swagger_endpoint: "${CFOADAPTER_SWAGGER_URL}/api/cfo/process"
+      payload_field: "transaction_contract"
+      entity_id_field: "order_id"
+    verify_after: 60
+
+  UNKNOWN:
+    action: "escalate"
+    description: "Unable to determine root cause - requires manual investigation"
+    params:
+      team: "sre"
+      channel: "${SLACK_SRE_CHANNEL}"
+      priority: "high"
+      include_full_evidence: true
+      create_ticket: true
+
+# =============================================================================
+# VERIFICATION: How to confirm the fix worked
+# =============================================================================
+# Success = record exists in cforequest collection
+verification:
+  collection: "cforequest"
+  find_by:
+    orderId: "order_id"
+  success_condition:
+    - field: "_id"
+      operator: "exists"
+      value: true
+  timeout: 300
+  retry_interval: 30
+
+# =============================================================================
+# NOTIFICATIONS: Alert configuration
+# =============================================================================
+notifications:
+  on_detection:
+    enabled: true
+    channels:
+      - type: "slack"
+        channel: "${SLACK_ALERTS_CHANNEL}"
+        template: |
+          :warning: *CFO Notification Delayed*
+          Order: `{order_id}`
+          Email: {email}
+          Created: {created_date}
+          Age: {age_minutes} minutes (SLA: 5 min)
+
+  on_diagnosis:
+    enabled: true
+    channels:
+      - type: "slack"
+        channel: "${SLACK_ALERTS_CHANNEL}"
+        template: |
+          :mag: *Root Cause Identified*
+          Order: `{order_id}`
+          Issue: {diagnosis_category}
+          Severity: {severity}
+          Auto-remediable: {auto_remediable}
+
+  on_remediation:
+    enabled: true
+    channels:
+      - type: "slack"
+        channel: "${SLACK_ALERTS_CHANNEL}"
+        template: |
+          :hammer_and_wrench: *Remediation {status}*
+          Order: `{order_id}`
+          Action: {remediation_action}
+          Result: {result}
+
+  on_resolution:
+    enabled: true
+    channels:
+      - type: "slack"
+        channel: "${SLACK_ALERTS_CHANNEL}"
+        template: |
+          :white_check_mark: *CFO Notification Sent*
+          Order: `{order_id}`
+          Email: {email}
+          Resolution time: {resolution_time_minutes} minutes
